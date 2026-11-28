@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { getStore } from '@netlify/blobs';
 import base from '../data/products.mjs';
 const STATUS=['baru','diproses','selesai','batal'];
-const env=process.env, COLS=['photos','prices','products','site'];
+const env=process.env, COLS=['photos','prices','products','site','stock'];
 const json=(o,s=200)=>Response.json(o,{status:s,headers:{'cache-control':'no-store'}});
 const mac=b=>crypto.createHmac('sha256',env.AUTH_SECRET).update(b).digest('base64url');
 const same=(a,b)=>{const x=Buffer.from(String(a)),y=Buffer.from(String(b));return x.length===y.length&&crypto.timingSafeEqual(x,y)};
@@ -10,6 +10,15 @@ const phone=v=>String(v||'').replace(/\D/g,'').replace(/^0/,'62');
 function session(u){const b=Buffer.from(JSON.stringify({...u,exp:Date.now()+(u.r==='admin'?12:720)*36e5})).toString('base64url');return json({token:b+'.'+mac(b),user:u})}
 function who(req){try{const [b,s]=(req.headers.get('authorization')||'').slice(7).split('.');if(!same(s,mac(b)))return null;const u=JSON.parse(Buffer.from(b,'base64url'));return u.exp>Date.now()?u:null}catch{return null}}
 
+async function adjust(db,ch){
+  for(let i=0;i<6;i++){
+    const c=await db.getWithMetadata('col_stock',{type:'json'}); if(!c) return {held:[]};
+    const s=c.data, held=[];
+    for(const [id,d] of ch){ if(!Object.hasOwn(s,id)) continue; const n=s[id].qty+d; if(n<0) return {short:id,left:s[id].qty}; s[id]={qty:n}; held.push([id,-d]) }
+    if(!held.length||(await db.setJSON('col_stock',s,{onlyIfMatch:c.etag})).modified) return {held}
+  }
+  return {busy:true}
+}
 export default async req=>{
   const path=new URL(req.url).pathname, M=req.method;
   try{
@@ -48,6 +57,7 @@ export default async req=>{
       const b=await req.json(), list=Array.isArray(b.items)?b.items:[];
       if(!list.length||list.length>50) return json({error:'Isi keranjang 1 sampai 50 produk'},400);
       const [prices,added]=await Promise.all(['col_prices','col_products'].map(async k=>await db.get(k,{type:'json'})||{}));
+      if(new Set(list.map(x=>x.id)).size!==list.length) return json({error:'Produk ganda di keranjang'},400);
       const items=[];
       for(const {id,q} of list){
         const x=base.find(p=>p[3]===id), n=Object.hasOwn(added,id)?added[id]:x&&{name:x[0],price:x[1],unit:x[2]};
@@ -55,7 +65,12 @@ export default async req=>{
         items.push({name:n.name,unit:n.unit,q,price:prices[id]?.price||n.price})}
       const id=Date.now().toString(36)+crypto.randomBytes(3).toString('hex');
       const o={id,uid:u.u,buyer:u.n,at:Date.now(),status:'baru',note:String(b.note||'').slice(0,300),items,total:items.reduce((t,i)=>t+i.price*i.q,0)};
-      await db.setJSON('order_'+u.u+'_'+id,o); return json(o)}
+      const st=await adjust(db,list.map(x=>[x.id,-x.q]));
+      if(st.short) return json({error:'Stok '+items[list.findIndex(x=>x.id===st.short)].name+' tinggal '+st.left},409);
+      if(st.busy) return json({error:'Sedang ramai, coba lagi'},409);
+      o.held=st.held;
+      try{await db.setJSON('order_'+u.u+'_'+id,o)}catch(e){await adjust(db,st.held);throw e}
+      return json(o)}
     if(path==='/api/orders'&&M==='GET'){
       const {blobs}=await db.list({prefix:u.r==='admin'?'order_':'order_'+u.u+'_'});
       const keys=blobs.map(x=>x.key).sort((x,y)=>y.split('_').pop().localeCompare(x.split('_').pop())).slice(0,200);
@@ -69,6 +84,8 @@ export default async req=>{
       const id=crypto.randomBytes(8).toString('hex'); await db.set('img_'+id,buf); return json({id})}
     if(m&&m[2]&&(M==='PUT'||M==='DELETE')){
       const key='col_'+m[1], val=M==='PUT'?await req.json():null;
+      if(val&&m[1]==='stock'&&!(Number.isInteger(val.qty)&&val.qty>=0&&val.qty<=100000)) return json({error:'Stok harus angka 0 sampai 100000'},400);
+      if(val&&m[1]==='site'&&m[2]==='pay'&&!(Array.isArray(val.accounts)&&val.accounts.length<=5)) return json({error:'Maksimal 5 rekening'},400);
       for(let i=0;i<5;i++){
         const cur=await db.getWithMetadata(key,{type:'json'}), col=cur?.data||{};
         if(val) col[m[2]]=val; else delete col[m[2]];
@@ -76,9 +93,12 @@ export default async req=>{
         if(r.modified) return json({ok:true})}
       return json({error:'Sedang ramai, coba lagi'},409)}
     if(M==='PUT'&&(m=path.match(/^\/api\/orders\/([^/]+)\/(\w+)$/))){
-      const key='order_'+decodeURIComponent(m[1])+'_'+m[2], {status}=await req.json(), o=await db.get(key,{type:'json'});
-      if(!o||!STATUS.includes(status)) return json({error:'Pesanan atau status tidak valid'},400);
-      await db.setJSON(key,{...o,status}); return json({ok:true})}
+      const key='order_'+decodeURIComponent(m[1])+'_'+m[2], {status}=await req.json(), c=await db.getWithMetadata(key,{type:'json'});
+      if(!c||!STATUS.includes(status)) return json({error:'Pesanan atau status tidak valid'},400);
+      if(c.data.status==='batal') return json({error:'Pesanan batal tidak bisa diubah'},409);
+      if(!(await db.setJSON(key,{...c.data,status},{onlyIfMatch:c.etag})).modified) return json({error:'Pesanan baru saja berubah, muat ulang'},409);
+      if(status==='batal'&&c.data.held&&(await adjust(db,c.data.held)).busy) return json({error:'Dibatalkan, tetapi stok belum kembali. Perbarui manual.'},409);
+      return json({ok:true})}
     return json({error:'not found'},404);
   }catch(e){console.error(e);return json({error:'Kesalahan server'},500)}
 };
